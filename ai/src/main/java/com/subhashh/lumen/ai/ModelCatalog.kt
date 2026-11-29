@@ -112,16 +112,35 @@ object OcrModel {
     /** The original line reader, from earlier downloads: read with until [rec] arrives. */
     private val oldRec = ModelFile("rec.onnx", 21_159_378, "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634")
     private val chars = ModelFile("rec.yml", 150_579, "ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1")
+    /**
+     * PP-OCRv5 Arabic line reader and its 747-character dictionary. Optional: text reading works
+     * without them (Latin/CJK only); an Arabic update adds them.
+     */
+    private val arabicRec = ModelFile("arabic_rec.onnx", 8_023_828, "c1192e632d0baa9146ae5b756a0e635e3dc63c1733737ebfd1629e87144e9295")
+    private val arabicChars = ModelFile("arabic_dict.txt", 2_369, "7f92f7dbb9b75a4787a83bfb4f6d14a8ab515525130c9d40a9036f61cf6999e9")
+
+    /**
+     * RapidOCR's mirror of PaddleOCR's PP-OCRv5 Arabic model. Pinned by commit so the files
+     * can't change under us; [OcrModel.files] checks their SHA-256 before use.
+     */
+    private const val ArabicRepo = "DjB314/RapidOCR"
+    private const val ArabicCommit = "04e88d0483f0bfcdd0f29429594244c10bfc2867"
 
     val files = listOf(
         det,
         rec,
         chars,
         ModelFile(DetGpu, 9_869_976, "8a7676cbc5a01ca47544bf95af2196c8b1b6c7b75beec9ad9b17857dffb71d1e"),
+        arabicRec,
+        arabicChars,
     )
     val bytes: Long get() = files.sumOf { it.bytes }
 
-    fun url(file: ModelFile) = "https://huggingface.co/$Repo/resolve/$Commit/${file.name}"
+    fun url(file: ModelFile): String = when (file) {
+        arabicRec -> "https://huggingface.co/$ArabicRepo/resolve/$ArabicCommit/v3.9.2/onnx/PP-OCRv5/rec/arabic_PP-OCRv5_rec_mobile.onnx"
+        arabicChars -> "https://huggingface.co/$ArabicRepo/resolve/$ArabicCommit/v3.9.2/paddle/PP-OCRv5/rec/arabic_PP-OCRv5_rec_mobile/ppocrv5_arabic_dict.txt"
+        else -> "https://huggingface.co/$Repo/resolve/$Commit/${file.name}"
+    }
 
     fun dir(context: Context) = File(context.noBackupFilesDir, "models/ppocrv6-small")
 
@@ -130,7 +149,14 @@ object OcrModel {
     /** The line reader to use: the int8 one once downloaded, else an earlier download's. */
     fun recFile(context: Context): File = File(dir(context), if (inPlace(context, rec) || !inPlace(context, oldRec)) rec.name else oldRec.name)
 
-    /** Text can be read; an earlier download, missing this version's newer files, still reads. */
+    /** The Arabic line reader and its dictionary, when both were downloaded. */
+    fun arabicRecFile(context: Context): File? = File(dir(context), arabicRec.name).takeIf { inPlace(context, arabicRec) }
+    fun arabicCharsFile(context: Context): File? = File(dir(context), arabicChars.name).takeIf { inPlace(context, arabicChars) }
+
+    /**
+     * Text can be read; an earlier download, missing this version's newer files or the optional
+     * Arabic model, still reads. [complete] asks for every file, so Settings offers the update.
+     */
     fun installed(context: Context): Boolean =
         inPlace(context, det) && inPlace(context, chars) && (inPlace(context, rec) || inPlace(context, oldRec))
 

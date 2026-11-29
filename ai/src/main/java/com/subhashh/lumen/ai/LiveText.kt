@@ -119,7 +119,17 @@ object LiveText {
     private suspend fun loadedReader(context: Context): TextReader = reader ?: run {
         val npu = Npu.textDetector(context)
         val gpu = npu == null && GpuCheck.useGpu(context, GpuCheck.Target(OcrModel.DetId, File(OcrModel.dir(context), OcrModel.DetGpu), OcrModel.DetInputs))
-        ModelRepair.loading(context) { TextReader(OcrModel.dir(context), OcrModel.recFile(context), Threads, gpu, npu) }.also { reader = it }
+        ModelRepair.loading(context) {
+            TextReader(
+                OcrModel.dir(context),
+                OcrModel.recFile(context),
+                Threads,
+                gpu,
+                npu,
+                OcrModel.arabicRecFile(context),
+                OcrModel.arabicCharsFile(context),
+            )
+        }.also { reader = it }
     }
 
     /** The viewer closed: frees the text models after [KeepMs] unless it opens again first. */
