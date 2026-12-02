@@ -24,8 +24,8 @@ Android. It is a separate library so that other apps can use it too.
 - **Smart Search.** Find photos and videos from a description, for example "cat sleeping on a
   chair". Put words in quotes to find an exact phrase in the text of a photo. Write two names to
   find photos with both people.
-- **Text in photos and videos.** Read the text in photos and in video frames. The library keeps
-  the position of each line, so an app can let users select and copy words.
+- **Text in photos and videos.** Read Arabic and Latin/CJK text in photos and in video frames.
+  The library keeps the position of each line, so an app can let users select and copy words.
 - **People.** Find the faces in photos and videos and group them into people. Users can name,
   merge and hide people. Search uses the people to give better results for names.
 - **Subtitles.** Make subtitles for a video, and save them as SRT or WebVTT files.
@@ -54,7 +54,7 @@ Android. It is a separate library so that other apps can use it too.
 |---|---|---|
 | Smart Search, Accurate | SigLIP 2 | 670 MB |
 | Smart Search, Fast | CLIP ViT-B/32 | 240 MB |
-| Text | PP-OCRv6 small | 23 MB |
+| Text | PP-OCRv6 small + PP-OCRv5 Arabic | 31 MB |
 | People | YuNet and SFace | 39 MB |
 | Subtitles | Whistle and Silero VAD | 18 MB |
 
@@ -189,6 +189,7 @@ cd lumen-ai
 | [SigLIP 2](https://huggingface.co/google/siglip2-base-patch16-224), Google | Smart Search, Accurate | Apache 2.0 |
 | [OpenCLIP ViT-B/32](https://github.com/mlfoundations/open_clip), LAION and OpenAI | Smart Search, Fast | MIT |
 | [PP-OCRv6](https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx), PaddlePaddle | Text | Apache 2.0 |
+| [PP-OCRv5 Arabic](https://huggingface.co/DjB314/RapidOCR), PaddlePaddle (RapidOCR mirror) | Text in Arabic | Apache 2.0 |
 | [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet), OpenCV Zoo | Finding faces | MIT |
 | [SFace](https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface), OpenCV Zoo | Telling faces apart | Apache 2.0 |
 | [Whistle and needle](https://huggingface.co/Cactus-Compute/whistle), Cactus Compute | Subtitles | Apache 2.0 |

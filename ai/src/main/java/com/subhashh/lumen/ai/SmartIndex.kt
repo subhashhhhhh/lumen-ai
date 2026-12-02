@@ -405,8 +405,9 @@ object SmartIndex {
                 throw e
             }
             if (backlog) {
-                // Too warm, or the model kept failing: try again later (WorkManager backs off).
-                return if (outcome == Indexer.Outcome.TooHot || outcome == Indexer.Outcome.Failing) Result.retry() else Result.success()
+                // Anything but a complete pass has items left (too warm, the model kept failing,
+                // or some were skipped): try again later (WorkManager backs off).
+                return if (outcome == Indexer.Outcome.Done) Result.success() else Result.retry()
             }
             // New-items job: queue the next watch, and leave anything beyond the limit to the charger.
             watchForNew(applicationContext, ExistingWorkPolicy.APPEND_OR_REPLACE)

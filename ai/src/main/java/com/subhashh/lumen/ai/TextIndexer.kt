@@ -49,7 +49,10 @@ class TextIndexer(private val context: Context) {
         val todo = library.filter { (known[it.id] != it.modified || (!it.isVideo && it.id in needLines)) && (only == null || it.id in only) && (videos || !it.isVideo) }
             .sortedWith(compareBy<MediaRef> { it.isVideo }.thenByDescending { it.takenAt })
         val px = LumenAi.host.settings.videoDetailPx
-        var finished = library.size - todo.size
+        // The store's count, not library.size - todo.size: a new-items run (`only`) has a tiny
+        // todo but must never report the whole library as done.
+        var finished = store.count()
+        var skipped = 0
         SmartIndex.reportText(context, finished, library.size)
         if (todo.isEmpty()) return Indexer.Outcome.Done
 
@@ -60,7 +63,17 @@ class TextIndexer(private val context: Context) {
         AiState(context).setProcessor(ModelPack.Text, processor)
         Log.i(Tag, "Reading text with detection on the $processor")
         val streak = Indexer.FailureStreak()
-        ModelRepair.loading(context) { TextReader(OcrModel.dir(context), OcrModel.recFile(context), Threads, gpu, npu) }.use { reader ->
+        ModelRepair.loading(context) {
+            TextReader(
+                OcrModel.dir(context),
+                OcrModel.recFile(context),
+                Threads,
+                gpu,
+                npu,
+                OcrModel.arabicRecFile(context),
+                OcrModel.arabicCharsFile(context),
+            )
+        }.use { reader ->
             val pace = Pace()
             for ((n, item) in todo.withIndex()) {
                 if (n >= limit) return Indexer.Outcome.Partial
@@ -73,29 +86,48 @@ class TextIndexer(private val context: Context) {
                         if (it is CancellationException) throw it
                         Log.w(Tag, "Couldn't read ${item.name}", it)
                     }.getOrNull()
-                    val lines = video?.lines.orEmpty()
-                    store.put(item.id, item.modified, lines.joinToString("\n"))
-                    Log.d(Tag, "${item.name.take(40)}: ${item.durationMs / 1000}s video, ${video?.frames ?: 0} frames, " +
-                        "${video?.looked ?: 0} looked at, ${video?.read ?: 0} lines read, ${lines.size} kept, ${SystemClock.elapsedRealtime() - started} ms")
+                    if (video == null) {
+                        // Couldn't decode or read it: keep it as no text so one bad file can't
+                        // stall the pass; it's read again if the file changes.
+                        store.put(item.id, item.modified, "")
+                        Log.d(Tag, "${item.name.take(40)}: unreadable video, stored as no text")
+                    } else {
+                        val lines = video.lines
+                        store.put(item.id, item.modified, lines.joinToString("\n"))
+                        Log.d(Tag, "${item.name.take(40)}: ${item.durationMs / 1000}s video, ${video.frames} frames, " +
+                            "${video.looked} looked at, ${video.read} lines read, ${lines.size} kept, ${SystemClock.elapsedRealtime() - started} ms")
+                    }
                 } else {
                     // With where each line is, so Live Text in the viewer has them ready.
                     val bitmap = Indexer.readOrNull(item) { MediaFrames.forReading(context, item, ReadSide) }
-                    val read = if (bitmap == null) {
-                        null
+                    if (bitmap == null) {
+                        // A corrupt or unsupported file is marked read with no text: one bad
+                        // photo must not stall the whole pass forever.
+                        store.put(item.id, item.modified, "")
+                        Log.d(Tag, "${item.name.take(40)}: unreadable, stored as no text")
                     } else {
-                        try {
+                        val read = try {
                             Indexer.modelOrNull(item, streak) { LiveText.Result(reader.readLines(bitmap), bitmap.width, bitmap.height) }
                         } finally {
                             bitmap.recycle()
-                        } ?: if (streak.tooMany) return Indexer.Outcome.Failing else continue
+                        }
+                        if (read == null) {
+                            if (streak.tooMany) return Indexer.Outcome.Failing
+                            skipped++
+                            continue
+                        }
+                        val lines = read.lines.map { it.text }
+                        store.put(item.id, item.modified, lines.joinToString("\n"))
+                        store.putLines(item.id, item.modified, read.width, read.height, LiveText.encode(read.lines))
+                        Log.d(Tag, "${item.name.take(40)}: ${lines.size} lines, ${SystemClock.elapsedRealtime() - started} ms")
                     }
-                    val lines = read?.lines.orEmpty().map { it.text }
-                    store.put(item.id, item.modified, lines.joinToString("\n"))
-                    if (read != null) store.putLines(item.id, item.modified, read.width, read.height, LiveText.encode(read.lines))
-                    Log.d(Tag, "${item.name.take(40)}: ${lines.size} lines, ${SystemClock.elapsedRealtime() - started} ms")
                 }
                 SmartIndex.reportText(context, ++finished, library.size)
             }
+        }
+        if (skipped > 0) {
+            Log.i(Tag, "Skipped $skipped items this pass; trying them again later")
+            return Indexer.Outcome.Partial
         }
         return Indexer.Outcome.Done
     }
