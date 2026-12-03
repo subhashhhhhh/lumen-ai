@@ -16,6 +16,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
 import java.io.File
 
 /** A Smart Features part that downloads, updates and is removed on its own from Settings. */
@@ -46,6 +48,41 @@ sealed interface DownloadState {
 object ModelDownloads {
     private val mutableState = MutableStateFlow<DownloadState>(DownloadState.Idle)
     val state: StateFlow<DownloadState> = mutableState.asStateFlow()
+
+    internal val fileLock = Mutex()
+    private val packLocks = ModelPack.entries.associateWith { java.util.concurrent.locks.ReentrantLock() }
+    private val generations = ModelPack.entries.associateWith { 0L }.toMutableMap()
+
+    internal fun lockPacks(packs: Collection<ModelPack>): () -> Unit {
+        val locks = packs.distinct().sortedBy { it.ordinal }.map { packLocks.getValue(it) }
+        locks.forEach { it.lock() }
+        return { locks.asReversed().forEach { it.unlock() } }
+    }
+
+    internal fun packGenerations(): Map<ModelPack, Long> {
+        val unlock = lockPacks(ModelPack.entries)
+        return try { generations.toMap() } finally { unlock() }
+    }
+
+    internal fun lockUnchanged(packs: List<ModelPack>, snapshot: Map<ModelPack, Long>): () -> Unit {
+        val unlock = lockPacks(packs)
+        if (packs.any { generations[it] != snapshot[it] }) {
+            unlock()
+            throw CancellationException("Pack removed during import")
+        }
+        return unlock
+    }
+
+    internal inline fun <T> withPackLock(pack: ModelPack, action: () -> T): T {
+        val unlock = lockPacks(listOf(pack))
+        return try { action() } finally { unlock() }
+    }
+    private val mutableFileChanges = MutableStateFlow(0)
+    val fileChanges: StateFlow<Int> = mutableFileChanges.asStateFlow()
+
+    internal fun filesChanged() {
+        mutableFileChanges.update { it + 1 }
+    }
 
     /** The tier chosen in Settings: the one downloads fetch. */
     fun model(context: Context) = ModelCatalog.byId(LumenAi.host.settings.searchModelId)
@@ -107,6 +144,10 @@ object ModelDownloads {
     internal fun downloadedFiles(context: Context): List<Triple<ModelPack, List<ModelFile>, File>> =
         ModelCatalog.all.map { Triple(ModelPack.Search, (it.files + it.files(context)).distinct(), it.dir(context)) } +
             (ModelPack.entries - ModelPack.Search).map { pack -> part(context, pack).let { Triple(pack, it.files, it.dir) } }
+
+    /** Files for this phone and their catalog URLs, with their destination paths. */
+    fun fileList(context: Context, pack: ModelPack): List<Pair<String, String>> =
+        part(context, pack).let { part -> part.files.map { File(part.dir, it.name).absolutePath to part.url(it) } }
 
     /** Download size of [pack] (Search: the chosen tier). */
     fun bytes(context: Context, pack: ModelPack): Long = part(context, pack).files.sumOf { it.bytes }
@@ -228,6 +269,8 @@ object ModelDownloads {
      */
     fun delete(context: Context, pack: ModelPack, wifiOnly: Boolean, keepData: Boolean = false) {
         cancel(context, pack, wifiOnly)
+        withPackLock(pack) {
+        generations[pack] = generations.getValue(pack) + 1
         // The background pass may be using these files; it restarts without them.
         SmartIndex.cancel(context)
         when (pack) {
@@ -253,6 +296,8 @@ object ModelDownloads {
             }
         }
         SmartIndex.schedule(context)
+        filesChanged()
+        }
     }
 
     private fun remaining(files: List<ModelFile>, dir: File): Long = files.sumOf { file ->
@@ -271,7 +316,10 @@ object ModelDownloads {
      * done, else whether to retry later (false: a pack failed for good, the rest were fetched). Cancellation propagates, leaving `.part` files to
      * resume from.
      */
-    suspend fun run(context: Context, onProgress: (pack: ModelPack, done: Long, total: Long) -> Unit): Boolean? {
+    suspend fun run(context: Context, onProgress: (pack: ModelPack, done: Long, total: Long) -> Unit): Boolean? =
+        runQueue(context, onProgress)
+
+    private suspend fun runQueue(context: Context, onProgress: (ModelPack, Long, Long) -> Unit): Boolean? {
         // A mirror (where Hugging Face is blocked, as in China) serves the same files at the same
         // paths; every file is still checked against its SHA-256. The token is Hugging Face's own:
         // never sent to a mirror.
@@ -283,6 +331,7 @@ object ModelDownloads {
             // Re-read each time: packs can be added or cancelled while one downloads.
             val pack = queue(context).firstOrNull() ?: break
             val part = part(context, pack)
+            val generation = withPackLock(pack) { generations.getValue(pack) }
             val total = part.files.sumOf { it.bytes }
             val report = { done: Long, all: Long ->
                 mutableState.value = DownloadState.Running(pack, done, all)
@@ -294,7 +343,12 @@ object ModelDownloads {
                 }
             }
             try {
-                ModelDownloader(part.files, { file -> mirrored(part.url(file), mirror) }, part.dir, token).run(0, total, report)
+                ModelDownloader(part.files, { file -> mirrored(part.url(file), mirror) }, part.dir, token) { source, dest ->
+                    withPackLock(pack) {
+                        if (generations.getValue(pack) != generation) throw CancellationException("Pack removed")
+                        source.renameTo(dest)
+                    }
+                }.run(0, total, report)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: DownloadException) {
@@ -311,6 +365,8 @@ object ModelDownloads {
                 setQueue(context, queue(context) - pack)
                 continue
             }
+            withPackLock(pack) {
+            if (generations.getValue(pack) != generation) throw CancellationException("Pack removed")
             if (pack == ModelPack.Search) {
                 val model = model(context)
                 // Files a newer version no longer uses (Accurate's ONNX image model, before LiteRT);
@@ -325,11 +381,15 @@ object ModelDownloads {
             }
             AiState(context).clearChecksumFailures()
             setQueue(context, queue(context) - pack)
-            if (pack == ModelPack.Cutout) Cutout.prepare(context)
-            if (pack != ModelPack.Subtitles && pack != ModelPack.Cutout) SmartIndex.startNow(context)
+            activate(context, setOf(pack))
+            }
         }
         mutableState.value = failed ?: DownloadState.Idle
         return if (failed != null) false else null
+    }
+
+    internal fun activate(context: Context, packs: Set<ModelPack>) {
+        activateModelPacks(packs, { Cutout.prepare(context) }, { SmartIndex.startNow(context) })
     }
 
     private const val JobId = 4201
@@ -341,4 +401,9 @@ object ModelDownloads {
         if (mirror == null || !url.startsWith(HuggingFace)) url else mirror.trimEnd('/') + url.removePrefix(HuggingFace)
 
     private const val HuggingFace = "https://huggingface.co"
+}
+
+internal fun activateModelPacks(packs: Set<ModelPack>, prepareCutout: () -> Unit, startIndex: () -> Unit) {
+    if (ModelPack.Cutout in packs) prepareCutout()
+    if (packs.any { it != ModelPack.Cutout && it != ModelPack.Subtitles }) startIndex()
 }
