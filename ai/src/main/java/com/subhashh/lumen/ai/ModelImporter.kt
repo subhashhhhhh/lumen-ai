@@ -61,6 +61,7 @@ internal class ModelImporter(
                     document.open().use { record(stage(it, candidates), staged, destinations) }
                 }
             }
+            currentCoroutineContext().ensureActive()
             val unlock = lock(staged.map { it.target })
             try { publish(staged) } finally { unlock() }
             return Outcome(staged.map { it.target })
@@ -88,14 +89,21 @@ internal class ModelImporter(
         if (!destinations.add(model.target.destination)) throw Invalid(Error.DuplicateFile)
     }
 
-    private suspend fun publish(staged: List<Staged>) {
+    /**
+     * Not suspending: it runs under the caller's pack locks, which belong to the thread that took
+     * them, so it must finish on that thread.
+     */
+    private fun publish(staged: List<Staged>) {
         val prepared = mutableListOf<Change>()
         val published = mutableListOf<Change>()
         val recovery = mutableSetOf<File>()
         try {
             for (model in staged) {
-                currentCoroutineContext().ensureActive()
                 val destination = model.target.destination
+                // Already installed and intact: nothing to replace (and no copy of a big model as backup).
+                if (destination.isFile && destination.length() == model.target.file.bytes &&
+                    ModelDownloader.sha256(destination) == model.target.file.sha256
+                ) continue
                 val directory = checkNotNull(destination.parentFile)
                 Files.createDirectories(directory.toPath())
                 val backup = if (destination.exists()) {
@@ -114,7 +122,6 @@ internal class ModelImporter(
                 prepared += Change(model, backup)
             }
 
-            currentCoroutineContext().ensureActive()
             // Finish publication or rollback even if the caller cancels during this short phase.
             for (change in prepared) {
                 move(change.staged.file, change.staged.target.destination)

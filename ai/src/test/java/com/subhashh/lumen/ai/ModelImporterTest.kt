@@ -77,6 +77,22 @@ class ModelImporterTest {
         assertArrayEquals(detector, detect.destination.readBytes())
     }
 
+    @Test fun reimportingAnIntactModelCountsItWithoutReplacingIt() = runBlocking {
+        val detect = target("yunet.onnx", detector)
+        assertNull(importer(detect).import("yunet.onnx", detector).rejection)
+        val moves = mutableListOf<File>()
+        val watching = ModelImporter(listOf(detect), File(folder.root, "staging")) { from, to ->
+            moves += to
+            Files.move(from.toPath(), to.toPath(), REPLACE_EXISTING)
+        }
+        val again = watching.import("yunet.onnx", detector)
+        assertNull(again.rejection)
+        assertEquals(listOf(detect), again.targets)
+        assertTrue(moves.isEmpty())
+        assertArrayEquals(detector, detect.destination.readBytes())
+        assertTrue(File(folder.root, "staging").listFiles().orEmpty().isEmpty())
+    }
+
     @Test fun zipWithOriginalModelNamesIsAccepted() = runBlocking {
         val detect = target("yunet.onnx", detector)
         val recognize = target("SM8650/adaface_ir101.tflite", recognizer)
