@@ -115,6 +115,18 @@ class EmbeddingStore private constructor(context: Context, private val model: Ai
         }
     }
 
+    /** The photos among [mediaIds] that are indexed, each with its vector (videos, which have several, aren't for this). */
+    fun photoVectors(mediaIds: List<Long>): Map<Long, FloatArray> = HashMap<Long, FloatArray>().apply {
+        val dim = model.spec.dim
+        for (some in mediaIds.chunked(100)) {
+            readableDatabase.rawQuery("SELECT media_id, vec FROM vectors WHERE at_ms = 0 AND media_id IN (${some.joinToString(",")})", null).use { c ->
+                while (c.moveToNext()) {
+                    put(c.getLong(0), FloatArray(dim).also { ByteBuffer.wrap(c.getBlob(1)).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(it) })
+                }
+            }
+        }
+    }
+
     /** Which items recent writes touched, so a copy in memory can catch up ([changedSince]). */
     private val changes = ChangeLog(ChangeLogSize)
 

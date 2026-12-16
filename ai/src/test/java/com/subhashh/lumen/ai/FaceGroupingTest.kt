@@ -114,6 +114,46 @@ class FaceGroupingTest {
         assertTrue(joined >= 0)
     }
 
+    /** [n] faces of one person, each in a photo of its own taken at [times]. */
+    private fun oneFace(times: List<Long>): FaceSet {
+        val r = Random(21)
+        val centre = unit(FloatArray(dim) { r.nextGaussian().toFloat() })
+        val rows = FaceRows(times.size, dim)
+        for (i in times.indices) rows.put(i, unit(FloatArray(dim) { centre[it] + 0.02f * r.nextGaussian().toFloat() }))
+        val media = LongArray(times.size) { 100L + it }
+        return FaceSet(
+            LongArray(times.size) { it + 1L }, media, LongArray(times.size), LongArray(times.size), BooleanArray(times.size) { true }, rows,
+            moments(media, media.toList().zip(times).toMap()),
+        )
+    }
+
+    @Test
+    fun severalTriesAtOnePhotoDontMakeAPerson() {
+        val burst = oneFace(listOf(0, 2_000, 5_000, 9_000, 30_000))
+        assertTrue(assignFaces(burst, rules, wake = null).newPeople.isEmpty())
+        // Seen again an hour later: now it's someone, with the burst's faces too.
+        val again = oneFace(listOf(0, 2_000, 5_000, 9_000, 30_000, 3_600_000))
+        assertEquals(listOf(6), assignFaces(again, rules, wake = null).newPeople.map { it.size })
+    }
+
+    @Test
+    fun steadyShootingIsManyMoments() {
+        // A photo every 20 s for ten minutes: not one long moment.
+        val media = LongArray(30) { it.toLong() }
+        val got = moments(media, media.associateWith { it * 20_000L })
+        assertTrue("${got.distinct().size} moments", got.distinct().size >= 7)
+        // No time known: each photo counts for itself.
+        assertEquals(media.toList(), moments(media, emptyMap()).toList())
+    }
+
+    @Test
+    fun peopleSeenInOneMomentAreFound() {
+        val s = oneFace(listOf(0, 1_000, 2_000, 3_600_000, 3_601_000, 9_000_000))
+        longArrayOf(7, 7, 7, 8, 9, 8).copyInto(s.person)
+        // 7: one burst. 8: two moments. 9: one face only, left alone.
+        assertEquals(setOf(7L), seenOnce(s))
+    }
+
     /** The grouping loop as it was before (FaceIndexer.kt, 21 Nov), over plain arrays. */
     private fun oldAssign(faces: List<FloatArray>, media: LongArray, clear: BooleanArray, start: LongArray): Pair<Map<Long, Long>, List<List<Long>>> {
         val person = arrayOfNulls<Long>(faces.size)

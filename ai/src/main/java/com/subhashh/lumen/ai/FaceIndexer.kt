@@ -68,13 +68,14 @@ class FaceIndexer(private val context: Context, private val model: AiModel?) {
         val library = Indexer.eligible(context)
         val known = store.indexed()
         store.remove(known.keys - library.mapTo(HashSet()) { it.id })
+        store.noteTimes(library)
         val todo = library.filter { known[it.id] != it.modified && (only == null || it.id in only) }.sortedByDescending { it.takenAt }
         val (videos, photos) = todo.partition { it.isVideo }
         var finished = library.size - todo.size
         SmartIndex.reportFaces(context, finished, library.size)
         if (todo.isEmpty()) {
             // Grouping takes a minute or more on a big library: only when faces came or went.
-            if (moving || store.signature(recognizer.id) != groupedAt(recognizer.id)) group(store, recognizer)
+            if (moving || store.signature(recognizer.id) != groupedAt(recognizer.id) || oldRules(recognizer.id)) group(store, recognizer)
             return@coroutineScope Indexer.Outcome.Done
         }
         val power = context.getSystemService(PowerManager::class.java)
@@ -191,14 +192,17 @@ class FaceIndexer(private val context: Context, private val model: AiModel?) {
         val id = recognizer.id
         val through = groups.getLong("$id:through", -1L)
         val now = System.currentTimeMillis()
-        val full = through < 0 || now - groups.getLong("$id:full", 0L) > FullEveryMs
+        val full = through < 0 || now - groups.getLong("$id:full", 0L) > FullEveryMs || oldRules(id)
         val newest = FaceGrouping.run(store, recognizer, since = if (full) null else through)
         groups.edit()
             .putString(id, store.signature(id))
             .putLong("$id:through", newest)
-            .apply { if (full) putLong("$id:full", now) }
+            .apply { if (full) putLong("$id:full", now).putInt("$id:rules", GroupRules) }
             .apply()
     }
+
+    /** Last grouped in full before people had to be seen in more than one moment. */
+    private fun oldRules(id: String) = groups.getInt("$id:rules", 1) < GroupRules
 
     private val groups get() = context.getSharedPreferences("lumen-ai-face-groups", Context.MODE_PRIVATE)
 
@@ -307,6 +311,8 @@ class FaceIndexer(private val context: Context, private val model: AiModel?) {
         const val Tag = "LumenFaces"
         val Threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
         const val GroupEvery = 200
+        /** 2: a person is seen in more than one moment. Raised, everything is grouped again once. */
+        const val GroupRules = 2
         /** A full grouping (every waiting face against every face) at most this often. */
         const val FullEveryMs = 7 * 24 * 60 * 60_000L
         const val CropPx = 256

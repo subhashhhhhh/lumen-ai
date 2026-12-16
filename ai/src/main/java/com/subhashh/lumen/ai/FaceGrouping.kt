@@ -12,7 +12,8 @@ import kotlin.math.sqrt
  * person of its most similar face that has one, if that's at least [FaceRecognizer.samePerson]
  * alike. Else, if [MinFaces] − 1 other unassigned faces are that alike, they start a new person
  * together; or if one waiting face in another photo or video is [FaceRecognizer.strongPair]
- * alike, the two do. Otherwise it waits for more faces of whoever it is. Faces with a person never
+ * alike, the two do. Either way they must come from more than one **moment** ([moments]): five tries
+ * at one photo of a passer-by aren't someone to keep. Otherwise it waits for more faces of whoever it is. Faces with a person never
  * move: that's the user's to change (merge, split).
  *
  * One face at a time splits people whose faces vary a lot (actors across clips, lighting, makeup):
@@ -49,6 +50,7 @@ object FaceGrouping {
         val newest = set.ids.maxOrNull() ?: 0L
         val wake = since?.let { s -> BooleanArray(n) { set.ids[it] > s } }
         if (wake != null && wake.none { it }) return newest
+        if (wake == null) releaseOneMoment(store, set)
         val rules = Rules(recognizer.samePerson, recognizer.strongPair, recognizer.sameCentre)
         val result = assignFaces(set, rules, wake)
         val ids = store.assign(result.joins, result.newPeople)
@@ -130,6 +132,19 @@ object FaceGrouping {
     }
 
     /**
+     * Lets go of unnamed people seen in one moment only, made before that was a rule. Their faces
+     * wait, and become a person again once that face turns up another time. Named and hidden people stay.
+     */
+    private fun releaseOneMoment(store: FaceStore, set: FaceSet) {
+        val labels = store.labels()
+        val gone = seenOnce(set).filterTo(HashSet()) { p -> labels[p].let { it == null || (it.first == null && !it.second) } }
+        if (gone.isEmpty()) return
+        store.release(gone)
+        for (i in 0 until set.size) if (set.person[i] in gone) set.person[i] = 0L
+        Log.i(Tag, "Let go of ${gone.size} people seen in one moment only")
+    }
+
+    /**
      * Lets go of unnamed people whose faces don't look like one person ([FaceRecognizer.coherent]):
      * a chain of strangers, each a little like the next. Named and hidden people stay. Only
      * [touched] people, or all when null.
@@ -180,8 +195,47 @@ internal class FaceSet(
     val notPerson: LongArray,
     val clear: BooleanArray,
     val rows: FaceRows,
+    /** The moment each face's photo is from ([moments]); without times, every photo is its own. */
+    val moment: LongArray = mediaIds,
 ) {
     val size get() = ids.size
+}
+
+/** Photos taken within this of a moment's first are from the same one. */
+internal const val MomentMs = 60_000L
+
+/**
+ * The moment each of [mediaIds] is from, by when it was [taken]: photos within [MomentMs] of the
+ * moment's first one share it. Counted from the first, not from photo to photo, or an hour of
+ * steady shooting at a party would be one moment. A photo with no time is a moment of its own.
+ */
+internal fun moments(mediaIds: LongArray, taken: Map<Long, Long>): LongArray {
+    val of = HashMap<Long, Long>()
+    var start = Long.MIN_VALUE
+    var moment = 0L
+    for (id in mediaIds.distinct().filter { it in taken }.sortedWith(compareBy<Long> { taken.getValue(it) }.thenBy { it })) {
+        val at = taken.getValue(id)
+        if (start == Long.MIN_VALUE || at - start > MomentMs) {
+            start = at
+            moment = id
+        }
+        of[id] = moment
+    }
+    return LongArray(mediaIds.size) { of[mediaIds[it]] ?: mediaIds[it] }
+}
+
+/** People with two faces or more, all from one moment. */
+internal fun seenOnce(set: FaceSet): Set<Long> {
+    val first = HashMap<Long, Long>()
+    val faces = HashMap<Long, Int>()
+    val more = HashSet<Long>()
+    for (i in 0 until set.size) {
+        val p = set.person[i]
+        if (p == 0L) continue
+        faces.merge(p, 1, Int::plus)
+        if (first.getOrPut(p) { set.moment[i] } != set.moment[i]) more += p
+    }
+    return faces.filter { it.value >= 2 && it.key !in more }.keys
 }
 
 /**
@@ -294,7 +348,7 @@ internal fun assignFaces(set: FaceSet, rules: Rules, wake: BooleanArray?): Assig
                 val s = sims[j]
                 if (s < rules.samePerson) continue
                 close += j
-                if (person[j] == 0L && set.mediaIds[j] != set.mediaIds[i] && s >= pairSim) {
+                if (person[j] == 0L && set.moment[j] != set.moment[i] && s >= pairSim) {
                     pairSim = s
                     pair = j
                 }
@@ -310,7 +364,7 @@ internal fun assignFaces(set: FaceSet, rules: Rules, wake: BooleanArray?): Assig
                 if (joined < 0) newMembers.getValue(joined) += set.ids[i] else joins[set.ids[i]] = joined
             } else if (byPerson.isNotEmpty()) {
                 // Alike to someone's face but not to them: it waits rather than starting a twin.
-            } else if (close.size >= rules.minFaces - 1) {
+            } else if (close.size >= rules.minFaces - 1 && close.any { person[it] == 0L && set.moment[it] != set.moment[i] }) {
                 val p = nextNew--
                 val members = mutableListOf(set.ids[i])
                 person[i] = p

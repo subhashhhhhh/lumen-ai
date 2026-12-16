@@ -81,6 +81,33 @@ class FaceStore private constructor(context: Context) : SQLiteOpenHelper(context
         db.execSQL("CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT, hidden INTEGER NOT NULL DEFAULT 0, cover_face INTEGER)")
     }
 
+    override fun onOpen(db: SQLiteDatabase) {
+        // When each photo was taken ([noteTimes]). A table of its own and no new version: earlier
+        // releases still open the file.
+        if (!db.isReadOnly) db.execSQL("CREATE TABLE IF NOT EXISTS times (media_id INTEGER PRIMARY KEY, taken INTEGER NOT NULL)")
+    }
+
+    /** Notes when [library]'s photos and videos were taken, for telling moments apart ([moments]). */
+    fun noteTimes(library: List<MediaRef>) {
+        val known = times()
+        val changed = library.filter { known[it.id] != it.takenAt }
+        val gone = known.keys - library.mapTo(HashSet()) { it.id }
+        if (changed.isEmpty() && gone.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (item in changed) db.execSQL("INSERT OR REPLACE INTO times (media_id, taken) VALUES (?, ?)", arrayOf(item.id, item.takenAt))
+            for (id in gone) db.execSQL("DELETE FROM times WHERE media_id = ?", arrayOf(id))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun times(): Map<Long, Long> = HashMap<Long, Long>().apply {
+        writableDatabase.rawQuery("SELECT media_id, taken FROM times", null).use { c -> while (c.moveToNext()) put(c.getLong(0), c.getLong(1)) }
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         // 2: Not This Person.
         if (oldVersion < 2) db.execSQL("ALTER TABLE faces ADD COLUMN not_person INTEGER")
@@ -502,7 +529,7 @@ class FaceStore private constructor(context: Context) : SQLiteOpenHelper(context
                 clear[i] = (if (c.isNull(5)) Float.MAX_VALUE else c.getFloat(5)) >= minQuality
                 i++
             } while (c.moveToNext())
-            FaceSet(ids, media, person, notPerson, clear, rows)
+            FaceSet(ids, media, person, notPerson, clear, rows, moments(media, times()))
         }
 
     companion object {
