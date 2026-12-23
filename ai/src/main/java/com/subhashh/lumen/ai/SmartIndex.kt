@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.BatteryManager
+import android.os.PowerManager
 import android.provider.MediaStore
 import android.util.Log
 import androidx.work.OutOfQuotaPolicy
@@ -86,6 +87,44 @@ object SmartIndex {
     private val mutableTextProgress = MutableStateFlow<IndexProgress?>(null)
     /** The same for reading text in photos ([TextIndexer]). */
     val textProgress: StateFlow<IndexProgress?> = mutableTextProgress.asStateFlow()
+
+    private val mutableCooling = MutableStateFlow(false)
+    /** Whether indexing stopped because the phone is warm: it goes on once it has cooled down. */
+    val cooling: StateFlow<Boolean> = mutableCooling.asStateFlow()
+
+    private var coolWatch: PowerManager.OnThermalStatusChangedListener? = null
+
+    /**
+     * A pass stopped at thermal status [limit]. Once the phone is below it the backlog is queued
+     * afresh, rather than when WorkManager's back-off (longer after each try) runs out.
+     */
+    internal fun waitToCool(context: Context, limit: Int) {
+        val app = context.applicationContext
+        val power = app.getSystemService(PowerManager::class.java)
+        synchronized(mutableCooling) {
+            mutableCooling.value = true
+            coolWatch?.let(power::removeThermalStatusListener)
+            val watch = object : PowerManager.OnThermalStatusChangedListener {
+                override fun onThermalStatusChanged(status: Int) {
+                    if (status >= limit) return
+                    synchronized(mutableCooling) {
+                        power.removeThermalStatusListener(this)
+                        if (coolWatch !== this) return
+                        coolWatch = null
+                        mutableCooling.value = false
+                    }
+                    schedule(app, replace = true)
+                }
+            }
+            coolWatch = watch
+            power.addThermalStatusListener(watch)
+        }
+    }
+
+    /** A pass found the phone cool enough: nothing is waiting for that any more. */
+    internal fun cooled() {
+        mutableCooling.value = false
+    }
 
     fun report(context: Context, indexed: Int, total: Int) {
         mutableProgress.value = IndexProgress(indexed, total)
@@ -289,6 +328,7 @@ object SmartIndex {
             cancelUniqueWork(Backlog)
             cancelUniqueWork(New)
         }
+        cooled()
         mutableProgress.value = null
         mutableTextProgress.value = null
         mutableFaceProgress.value = null
@@ -404,6 +444,7 @@ object SmartIndex {
                 }
                 throw e
             }
+            if (outcome == Indexer.Outcome.Done) cooled()
             if (backlog) {
                 // Too warm, or the model kept failing: try again later (WorkManager backs off).
                 return if (outcome == Indexer.Outcome.TooHot || outcome == Indexer.Outcome.Failing) Result.retry() else Result.success()

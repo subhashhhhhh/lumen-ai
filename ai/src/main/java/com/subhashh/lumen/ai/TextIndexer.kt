@@ -1,7 +1,6 @@
 package com.subhashh.lumen.ai
 
 import android.content.Context
-import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CancellationException
@@ -53,7 +52,9 @@ class TextIndexer(private val context: Context) {
         SmartIndex.reportText(context, finished, library.size)
         if (todo.isEmpty()) return Indexer.Outcome.Done
 
-        val power = context.getSystemService(PowerManager::class.java)
+        val filmed = todo.count { it.isVideo }
+        val heat = Heat(context, todo.size - filmed, filmed)
+        if (heat.tooHot()) return Indexer.Outcome.TooHot
         val npu = Npu.textDetector(context)
         val gpu = npu == null && GpuCheck.useGpu(context, GpuCheck.Target(OcrModel.DetId, File(OcrModel.dir(context), OcrModel.DetGpu), OcrModel.DetInputs))
         val processor = if (npu != null) "NPU" else if (gpu) "GPU" else "CPU"
@@ -66,7 +67,7 @@ class TextIndexer(private val context: Context) {
                 if (n >= limit) return Indexer.Outcome.Partial
                 coroutineContext.ensureActive()
                 pace.rest()
-                if (power.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE) return Indexer.Outcome.TooHot
+                if (heat.tooHot()) return Indexer.Outcome.TooHot
                 val started = SystemClock.elapsedRealtime()
                 if (item.isVideo) {
                     val video = runCatching { VideoText.read(context, item, reader, px) }.onFailure {

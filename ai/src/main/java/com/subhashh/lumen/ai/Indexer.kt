@@ -2,7 +2,6 @@ package com.subhashh.lumen.ai
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.os.PowerManager
 import java.io.File
 import android.os.SystemClock
 import android.util.Log
@@ -48,9 +47,9 @@ class Indexer(private val context: Context, private val model: AiModel) {
         SmartIndex.report(context, finished, library.size)
         if (todo.isEmpty()) return@coroutineScope Outcome.Done
 
-        val power = context.getSystemService(PowerManager::class.java)
         // Leave the phone alone when it's getting warm; the next pass carries on.
-        fun tooHot() = power.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE
+        val heat = Heat(context, photos.size, videos.size)
+        if (heat.tooHot()) return@coroutineScope Outcome.TooHot
         var budget = limit
 
         val npu = Npu.searchModel(context, model)
@@ -67,7 +66,7 @@ class Indexer(private val context: Context, private val model: AiModel) {
                 if (budget-- <= 0) return@coroutineScope Outcome.Partial
                 ensureActive()
                 pace.rest()
-                if (tooHot()) return@coroutineScope Outcome.TooHot
+                if (heat.tooHot()) return@coroutineScope Outcome.TooHot
                 val thumbnail = readOrNull(item) { MediaFrames.thumbnail(context, item) }
                 if (thumbnail != null) {
                     val vector = modelOrNull(item, streak) { embedder.embedImage(thumbnail) }
@@ -115,7 +114,7 @@ class Indexer(private val context: Context, private val model: AiModel) {
                     when (message) {
                         is Queued.Frame -> {
                             pace.rest()
-                            if (tooHot()) return@coroutineScope Outcome.TooHot
+                            if (heat.tooHot()) return@coroutineScope Outcome.TooHot
                             val vector = runCatching { embedder.embedImage(message.bitmap) }.getOrNull()
                             message.bitmap.recycle()
                             // Pixels can differ while the content doesn't (a pan across one scene).

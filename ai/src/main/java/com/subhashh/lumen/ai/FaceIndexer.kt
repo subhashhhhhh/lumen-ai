@@ -3,7 +3,6 @@ package com.subhashh.lumen.ai
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CancellationException
@@ -78,8 +77,9 @@ class FaceIndexer(private val context: Context, private val model: AiModel?) {
             if (moving || store.signature(recognizer.id) != groupedAt(recognizer.id) || oldRules(recognizer.id)) group(store, recognizer)
             return@coroutineScope Indexer.Outcome.Done
         }
-        val power = context.getSystemService(PowerManager::class.java)
-        fun tooHot() = power.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE
+        // Before the model loads, and without grouping: that's work too, and the next pass does it.
+        val heat = Heat(context, photos.size, videos.size)
+        if (heat.tooHot()) return@coroutineScope Indexer.Outcome.TooHot
         var budget = limit
         val streak = Indexer.FailureStreak()
         ModelRepair.loading(context) { FaceReader(context, dir, Threads, recognizer) }.use { reader ->
@@ -88,7 +88,7 @@ class FaceIndexer(private val context: Context, private val model: AiModel?) {
                 if (budget-- <= 0) return@coroutineScope done(store, recognizer, Indexer.Outcome.Partial)
                 ensureActive()
                 pace.rest()
-                if (tooHot()) return@coroutineScope done(store, recognizer, Indexer.Outcome.TooHot)
+                if (heat.tooHot()) return@coroutineScope done(store, recognizer, Indexer.Outcome.TooHot)
                 val started = SystemClock.elapsedRealtime()
                 val bitmap = Indexer.readOrNull(item) { MediaFrames.forReading(context, item, FaceReader.ReadSide) }
                 val faces = if (bitmap == null) {
@@ -146,7 +146,7 @@ class FaceIndexer(private val context: Context, private val model: AiModel?) {
                         }
                         is Queued.Frame -> {
                             pace.rest()
-                            if (tooHot()) {
+                            if (heat.tooHot()) {
                                 message.bitmap.recycle()
                                 return@coroutineScope done(store, recognizer, Indexer.Outcome.TooHot)
                             }
