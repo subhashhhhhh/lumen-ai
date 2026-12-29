@@ -109,12 +109,12 @@ class KeyframeDecoder(private val context: Context, private val uri: Uri, privat
             var waiting = 0
             if (targets.isNotEmpty()) extractor.seekTo(syncFor(targets[0]), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             var inputDone = targets.isEmpty()
+            var sample = ByteBuffer.allocateDirect(SampleBytes)
             var lastOutput = SystemClock.elapsedRealtime()
             while (true) {
                 if (!inputDone) {
                     val index = codec.dequeueInputBuffer(TimeoutUs)
                     if (index >= 0) {
-                        val buffer = codec.getInputBuffer(index)!!
                         // Fed a little past this target (frames arrive out of order): on to the
                         // next, jumping ahead to its keyframe when that's further on.
                         while (feeding < targets.size && extractor.sampleTime >= targets[feeding] + PastUs) {
@@ -123,11 +123,21 @@ class KeyframeDecoder(private val context: Context, private val uri: Uri, privat
                                 extractor.seekTo(syncFor(targets[feeding]), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                             }
                         }
-                        val size = if (feeding < targets.size) extractor.readSampleData(buffer, 0) else -1
+                        // Read into memory of our own, not straight into the decoder's. One that hits
+                        // an error it can't get over (some HEVC, in Android's software decoder) lets go
+                        // of its buffers at once, from its own thread: reading from the file into one
+                        // took long enough to be caught halfway, and crashed the app.
+                        val length = if (feeding < targets.size) extractor.sampleSize else -1L
+                        if (length > sample.capacity()) sample = ByteBuffer.allocateDirect(length.toInt() + length.toInt() / 4)
+                        sample.clear()
+                        val size = if (length >= 0) extractor.readSampleData(sample, 0) else -1
                         if (size < 0) {
                             codec.queueInputBuffer(index, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputDone = true
                         } else {
+                            sample.position(0).limit(size)
+                            // Throws if the decoder is gone by now, which the caller can deal with.
+                            codec.getInputBuffer(index)!!.put(sample)
                             codec.queueInputBuffer(index, 0, size, extractor.sampleTime, 0)
                             extractor.advance()
                         }
@@ -195,6 +205,8 @@ class KeyframeDecoder(private val context: Context, private val uri: Uri, privat
         }
 
         const val TimeoutUs = 10_000L
+        /** Room for most compressed frames; grows for a bigger one. */
+        const val SampleBytes = 256 * 1024
         /** How far past a target to keep feeding: B-frames come out after frames fed later. */
         const val PastUs = 300_000L
         const val FrameTimeoutMs = 2_000L
