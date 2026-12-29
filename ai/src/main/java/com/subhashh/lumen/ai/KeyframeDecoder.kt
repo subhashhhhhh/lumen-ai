@@ -43,9 +43,12 @@ import kotlin.math.roundToInt
  * hardware decoders at once, and when an app asks for one more, Android takes one back from it,
  * which can be the player's own: the video stops. For a single frame (a thumbnail) software is
  * about as quick and can't take anything away. Throws when there's no software decoder for it.
+ *
+ * [convertHdr]: when the decoder can't turn HDR into normal colour itself, it's done here while
+ * drawing, instead of throwing. Good enough to look at (a thumbnail); models get the slower path.
  */
 @LumenAiEngine
-class KeyframeDecoder(private val context: Context, private val uri: Uri, private val software: Boolean = false) {
+class KeyframeDecoder(private val context: Context, private val uri: Uri, private val software: Boolean = false, private val convertHdr: Boolean = false) {
 
     /** The first frame, at most [px] on its long side, the right way up; null if there's none. */
     fun firstFrame(px: Int): Bitmap? {
@@ -147,7 +150,9 @@ class KeyframeDecoder(private val context: Context, private val uri: Uri, privat
                 if (out == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     // Still HDR coming out (the decoder can't tone-map): the slow path does it.
                     val now = codec.outputFormat.getIntegerOr(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-                    if (now == MediaFormat.COLOR_TRANSFER_ST2084 || now == MediaFormat.COLOR_TRANSFER_HLG) error("Decoder gives HDR frames")
+                    val stillHdr = now == MediaFormat.COLOR_TRANSFER_ST2084 || now == MediaFormat.COLOR_TRANSFER_HLG
+                    if (stillHdr && !convertHdr) error("Decoder gives HDR frames")
+                    gl.transfer = if (stillHdr) now else MediaFormat.COLOR_TRANSFER_SDR_VIDEO
                 } else if (out >= 0) {
                     lastOutput = SystemClock.elapsedRealtime()
                     val end = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
@@ -223,6 +228,10 @@ private class GlFrames(private val width: Int, private val height: Int) : AutoCl
     private val eglContext: EGLContext
     private val eglSurface: EGLSurface
     private val program: Int
+    /** For HDR frames, made when the first one comes. */
+    private var hdrProgram = 0
+    /** How the decoder's frames are lit: [MediaFormat.COLOR_TRANSFER_HLG] and ST2084 are brought down to normal colour in [read]. */
+    var transfer = MediaFormat.COLOR_TRANSFER_SDR_VIDEO
     private val texture: Int
     private val surfaceTexture: SurfaceTexture
     val surface: Surface
@@ -254,16 +263,7 @@ private class GlFrames(private val width: Int, private val height: Int) : AutoCl
         check(EGL14.eglMakeCurrent(display, eglSurface, eglSurface, eglContext)) { "eglMakeCurrent" }
 
         program = link(
-            """
-            attribute vec4 aPosition;
-            attribute vec4 aTexCoord;
-            uniform mat4 uTexMatrix;
-            varying vec2 vTexCoord;
-            void main() {
-                gl_Position = aPosition;
-                vTexCoord = (uTexMatrix * aTexCoord).xy;
-            }
-            """,
+            VertexShader,
             """
             #extension GL_OES_EGL_image_external : require
             precision mediump float;
@@ -320,7 +320,11 @@ private class GlFrames(private val width: Int, private val height: Int) : AutoCl
     fun read(): Bitmap {
         surfaceTexture.getTransformMatrix(matrix)
         GLES20.glViewport(0, 0, width, height)
+        val hdr = transfer != MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+        if (hdr && hdrProgram == 0) hdrProgram = link(VertexShader, HdrShader)
+        val program = if (hdr) hdrProgram else program
         GLES20.glUseProgram(program)
+        if (hdr) GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uHlg"), if (transfer == MediaFormat.COLOR_TRANSFER_HLG) 1f else 0f)
         val position = GLES20.glGetAttribLocation(program, "aPosition")
         val coord = GLES20.glGetAttribLocation(program, "aTexCoord")
         GLES20.glEnableVertexAttribArray(position)
@@ -343,6 +347,7 @@ private class GlFrames(private val width: Int, private val height: Int) : AutoCl
         surfaceTexture.release()
         GLES20.glDeleteTextures(1, intArrayOf(texture), 0)
         GLES20.glDeleteProgram(program)
+        if (hdrProgram != 0) GLES20.glDeleteProgram(hdrProgram)
         EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
         EGL14.eglDestroySurface(display, eglSurface)
         EGL14.eglDestroyContext(display, eglContext)
@@ -371,5 +376,51 @@ private class GlFrames(private val width: Int, private val height: Int) : AutoCl
         }
     }
 }
+
+private const val VertexShader = """
+    attribute vec4 aPosition;
+    attribute vec4 aTexCoord;
+    uniform mat4 uTexMatrix;
+    varying vec2 vTexCoord;
+    void main() {
+        gl_Position = aPosition;
+        vTexCoord = (uTexMatrix * aTexCoord).xy;
+    }
+"""
+
+/**
+ * HDR (BT.2020, HLG or PQ) to sRGB. Light is worked out as on a 1,000-nit screen, with 203 nits,
+ * HDR's white for paper and faces, as normal white; what's brighter is eased in below the top
+ * instead of cut off.
+ */
+private const val HdrShader = """
+    #extension GL_OES_EGL_image_external : require
+    precision highp float;
+    varying vec2 vTexCoord;
+    uniform samplerExternalOES sTexture;
+    uniform float uHlg;
+
+    vec3 hlg(vec3 v) {
+        vec3 low = v * v / 3.0;
+        vec3 high = (exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+        vec3 scene = mix(low, high, step(0.5, v));
+        float y = dot(scene, vec3(0.2627, 0.6780, 0.0593));
+        return scene * pow(max(y, 0.0001), 0.2) * 1000.0;
+    }
+
+    vec3 pq(vec3 v) {
+        vec3 p = pow(v, vec3(1.0 / 78.84375));
+        return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), vec3(1.0 / 0.1593017578125)) * 10000.0;
+    }
+
+    void main() {
+        vec3 v = clamp(texture2D(sTexture, vTexCoord).rgb, 0.0, 1.0);
+        vec3 light = (uHlg > 0.5 ? hlg(v) : pq(v)) / 203.0;
+        vec3 rgb = max(mat3(1.6605, -0.1246, -0.0182, -0.5876, 1.1329, -0.1006, -0.0728, -0.0083, 1.1187) * light, 0.0);
+        rgb = mix(rgb, 1.0 - 0.25 * exp((0.75 - rgb) / 0.25), step(0.75, rgb));
+        vec3 srgb = mix(rgb * 12.92, 1.055 * pow(max(rgb, 0.0001), vec3(1.0 / 2.4)) - 0.055, step(0.0031308, rgb));
+        gl_FragColor = vec4(srgb, 1.0);
+    }
+"""
 
 private fun MediaFormat.getIntegerOr(key: String, default: Int) = if (containsKey(key)) getInteger(key) else default
