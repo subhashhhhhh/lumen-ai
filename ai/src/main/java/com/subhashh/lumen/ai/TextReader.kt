@@ -27,8 +27,20 @@ import kotlin.math.roundToInt
  * Same steps as tools/ocr/ocr_reference.py, which checks them on the Mac. No OpenCV: every step
  * is a few lines here.
  */
-/** [recFile] is the line reader ([OcrModel.recFile]; the Search Lab swaps in others). */
-class TextReader(dir: File, recFile: File, threads: Int, gpu: Boolean = false, npu: NpuFile? = null) : AutoCloseable {
+/**
+ * [recFile] is the Latin/CJK line reader ([OcrModel.recFile]; the Search Lab swaps in others).
+ * [arabicRecFile]/[arabicCharsFile] are the optional PP-OCRv5 Arabic reader; when both are
+ * present, each line is read by both and the more confident, script-appropriate result wins.
+ */
+class TextReader(
+    dir: File,
+    recFile: File,
+    threads: Int,
+    gpu: Boolean = false,
+    npu: NpuFile? = null,
+    arabicRecFile: File? = null,
+    arabicCharsFile: File? = null,
+) : AutoCloseable {
     private val env = OrtEnvironment.getEnvironment()
     private val options = OrtSession.SessionOptions().apply {
         setIntraOpNumThreads(threads)
@@ -44,6 +56,13 @@ class TextReader(dir: File, recFile: File, threads: Int, gpu: Boolean = false, n
     private val rec = env.createSession(recFile.path, options)
     /** Index 0 is CTC's "no character"; the model adds a space after the list. */
     private val chars: Array<String> = loadChars(File(dir, "rec.yml"))
+    /** Optional Arabic reader. Both files must be present; otherwise only [rec] is used. */
+    private val recArabic: OrtSession? = arabicRecFile
+        ?.takeIf { arabicCharsFile?.isFile == true }
+        ?.let { runCatching { env.createSession(it.path, options) }.getOrNull() }
+    private val charsArabic: Array<String>? = arabicCharsFile
+        ?.takeIf { recArabic != null }
+        ?.let { runCatching { loadCharsPlain(it) }.getOrNull() }
 
     /**
      * Time spent per step, in ns, when set (Search Lab's profile); null in normal use. Keys:
@@ -480,10 +499,39 @@ class TextReader(dir: File, recFile: File, threads: Int, gpu: Boolean = false, n
         val lines = timed("cut") { boxes.map { cut(image, it) } }
         try {
             timings?.let { it["batches"] = (it["batches"] ?: 0L) + 1 }
-            return recognize(lines, lines.maxOf { it.width })
+            val width = lines.maxOf { it.width }
+            val latin = recognizeWith(rec, chars, lines, width)
+            val arabic = recArabic?.let { ar -> charsArabic?.let { dict -> recognizeWith(ar, dict, lines, width) } }
+            return latin.indices.map { i -> choose(latin[i], arabic?.getOrNull(i)) }
         } finally {
             lines.forEach { it.recycle() }
         }
+    }
+
+    /** Prefer the Arabic result only when it looks Arabic and is at least as confident. */
+    private fun choose(latin: Pair<Decoded, Float>?, arabic: Pair<Decoded, Float>?): Pair<Decoded, Float>? {
+        if (arabic == null) return latin
+        if (latin == null) return arabic.let { (d, px) -> logicalArabic(d) to px }
+        val l = latin.first
+        val a = arabic.first
+        val aArabic = a.text.count { it in '\u0600'..'\u06FF' }
+        val lArabic = l.text.count { it in '\u0600'..'\u06FF' }
+        return when {
+            aArabic > 0 && (lArabic == 0 || a.score >= l.score - 0.08) -> arabic.let { (d, px) -> logicalArabic(d) to px }
+            lArabic > 0 && l.score >= a.score - 0.08 -> latin
+            a.score > l.score + 0.03 -> arabic.let { (d, px) -> logicalArabic(d) to px }
+            else -> latin
+        }
+    }
+
+    /** [ArabicText.logicalOrder], with each character's model step kept for Live Text. */
+    private fun logicalArabic(d: Decoded): Decoded {
+        val order = ArabicText.logicalOrder(d.text)
+        if (order.indices.all { order[it] == it }) return d
+        val n = d.text.length
+        val out = buildString(n) { for (i in order) append(d.text[i]) }
+        val steps = IntArray(n) { d.steps.getOrElse(order[it]) { d.steps.lastOrNull() ?: 0 } }
+        return Decoded(out, IntArray(n) { it }, steps, d.score)
     }
 
     /**
@@ -491,7 +539,20 @@ class TextReader(dir: File, recFile: File, threads: Int, gpu: Boolean = false, n
      * LiteRT's GPU needs fixed sizes, and padding every batch to 8 lines at a fixed width cost
      * more than the GPU saved (Search Lab's reader check: 56 s vs 57 s on 30 screenshots).
      */
-    private fun recognize(lines: List<Bitmap>, width: Int): List<Pair<Decoded, Float>?> {
+    private fun recognizeWith(
+        session: OrtSession,
+        dict: Array<String>,
+        lines: List<Bitmap>,
+        width: Int,
+    ): List<Pair<Decoded, Float>?> {
+        // The output is [lines, steps, classes]: at 3200 px and 18,710 classes, 8 lines need
+        // ~239 MB. Keep one batch's output under a fixed budget, even if that means one line.
+        val classes = dict.size + 1
+        val approxSteps = ((width + 7) / 8).coerceAtLeast(1)
+        val maxLines = (MaxOutputFloats / (approxSteps.toLong() * classes)).toInt().coerceAtLeast(1)
+        if (lines.size > maxLines) {
+            return lines.chunked(maxLines).flatMap { recognizeWith(session, dict, it, width) }
+        }
         val plane = RecHeight * width
         val input = FloatArray(lines.size * 3 * plane)
         val argb = IntArray(plane)
@@ -508,9 +569,8 @@ class TextReader(dir: File, recFile: File, threads: Int, gpu: Boolean = false, n
         }
         val shape = longArrayOf(lines.size.toLong(), 3, RecHeight.toLong(), width.toLong())
         return OnnxTensor.createTensor(env, FloatBuffer.wrap(input), shape).use { x ->
-            timed("recognize") { rec.run(mapOf("x" to x)) }.use { result -> timed("decode") {
+            timed("recognize") { session.run(mapOf("x" to x)) }.use { result -> timed("decode") {
                 val out = (result[0] as OnnxTensor).floatBuffer
-                val classes = chars.size + 1
                 val steps = out.remaining() / (lines.size * classes)
                 val row = FloatArray(classes)
                 // Each step reads this many pixels of the (padded) line.
@@ -518,6 +578,7 @@ class TextReader(dir: File, recFile: File, threads: Int, gpu: Boolean = false, n
                 List(lines.size) { b ->
                     decode(
                         steps,
+                        dict,
                         best = { t ->
                             out.position((b * steps + t) * classes)
                             out.get(row)
@@ -537,13 +598,18 @@ class TextReader(dir: File, recFile: File, threads: Int, gpu: Boolean = false, n
      * A line read: its text, and for each character token, where in [text] it starts
      * ([offsets]) and the model step it was read at ([steps]): its column along the line.
      */
-    private class Decoded(val text: String, val offsets: IntArray, val steps: IntArray)
+    private class Decoded(val text: String, val offsets: IntArray, val steps: IntArray, val score: Double)
 
     /**
      * Greedy CTC: each step's most likely class ([best]), repeats and "no character" dropped.
      * [probability] is asked right after [best] for the same step, only for kept characters.
      */
-    private inline fun decode(steps: Int, best: (t: Int) -> Int, probability: (t: Int, c: Int) -> Double): Decoded? {
+    private inline fun decode(
+        steps: Int,
+        dict: Array<String>,
+        best: (t: Int) -> Int,
+        probability: (t: Int, c: Int) -> Double,
+    ): Decoded? {
         val text = StringBuilder()
         val offsets = ArrayList<Int>()
         val at = ArrayList<Int>()
@@ -555,7 +621,7 @@ class TextReader(dir: File, recFile: File, threads: Int, gpu: Boolean = false, n
             if (c != 0 && c != previous) {
                 offsets += text.length
                 at += t
-                text.append(if (c < chars.size) chars[c] else " ")
+                text.append(if (c < dict.size) dict[c] else " ")
                 confidence += probability(t, c)
                 kept++
             }
@@ -568,13 +634,19 @@ class TextReader(dir: File, recFile: File, threads: Int, gpu: Boolean = false, n
         // Trimming moves the text; keep the tokens inside it, shifted to match.
         val lead = raw.indexOf(line)
         val keep = offsets.indices.filter { offsets[it] >= lead && offsets[it] < lead + line.length }
-        return Decoded(line, IntArray(keep.size) { offsets[keep[it]] - lead }, IntArray(keep.size) { at[keep[it]] })
+        return Decoded(
+            line,
+            IntArray(keep.size) { offsets[keep[it]] - lead },
+            IntArray(keep.size) { at[keep[it]] },
+            confidence / kept,
+        )
     }
 
     override fun close() {
         gpuDet?.close()
         det?.close()
         rec.close()
+        recArabic?.close()
         options.close()
     }
 
@@ -643,6 +715,8 @@ class TextReader(dir: File, recFile: File, threads: Int, gpu: Boolean = false, n
         const val RecHeight = 48
         const val RecMaxWidth = 3200
         const val Batch = 8
+        /** Output floats one recognition run may allocate: 8M floats is ~32 MB. */
+        const val MaxOutputFloats = 8_000_000L
         const val MinLineScore = 0.5
         /** A box in about the same place as one in the frame before… */
         const val SamePlace = 0.6f
@@ -668,6 +742,13 @@ class TextReader(dir: File, recFile: File, threads: Int, gpu: Boolean = false, n
                     inList = false
                 }
             }
+            return out.toTypedArray()
+        }
+
+        /** A plain dictionary: one character (or token) per line; index 0 is CTC's blank. */
+        fun loadCharsPlain(file: File): Array<String> {
+            val out = arrayListOf("")
+            file.forEachLine { line -> if (line.isNotEmpty()) out += line }
             return out.toTypedArray()
         }
     }
