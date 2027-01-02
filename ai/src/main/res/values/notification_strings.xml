@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ai_index_vectors">Indexing photos and videos</string>
+    <string name="ai_index_text">Reading text in photos and videos</string>
+    <string name="ai_index_faces">Finding faces in photos and videos</string>
+    <string name="ai_smart_features">Smart Features</string>
+    <string name="ai_index_ready">Getting ready</string>
+    <string name="ai_index_progress">%1$,d of %2$,d</string>
+    <string name="ai_index_channel">Smart Features indexing</string>
+    <string name="ai_index_channel_desc">Progress while Smart Features read your library</string>
+    <string name="ai_index_pause">Pause for an hour</string>
+    <string name="ai_download_channel">Downloads</string>
+    <string name="ai_download_channel_desc">Downloading Smart Features models</string>
+    <string name="ai_download_title">Downloading %1$s</string>
+    <string name="ai_download_progress">%1$,d MB of %2$,d MB</string>
+    <string name="ai_download_cancel">Cancel</string>
+    <string name="ai_pack_search">Smart Search</string>
+    <string name="ai_pack_text">Text Reading</string>
+    <string name="ai_pack_faces">Faces</string>
+    <string name="ai_pack_subtitles">Subtitles</string>
+    <string name="ai_pack_cutout">Cutout</string>
+</resources>

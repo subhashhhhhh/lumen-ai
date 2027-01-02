@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ai_index_vectors">Foto’s en video’s indexeren</string>
+    <string name="ai_index_text">Tekst in foto’s en video’s lezen</string>
+    <string name="ai_index_faces">Gezichten in foto’s en video’s zoeken</string>
+    <string name="ai_smart_features">Slimme functies</string>
+    <string name="ai_index_ready">Voorbereiden</string>
+    <string name="ai_index_progress">%1$,d van %2$,d</string>
+    <string name="ai_index_channel">Slimme functies indexeren</string>
+    <string name="ai_index_channel_desc">Voortgang van de indexering van je bibliotheek</string>
+    <string name="ai_index_pause">Een uur pauzeren</string>
+    <string name="ai_download_channel">Downloads</string>
+    <string name="ai_download_channel_desc">Modellen voor slimme functies downloaden</string>
+    <string name="ai_download_title">%1$s downloaden</string>
+    <string name="ai_download_progress">%1$,d MB van %2$,d MB</string>
+    <string name="ai_download_cancel">Annuleren</string>
+    <string name="ai_pack_search">Slim zoeken</string>
+    <string name="ai_pack_text">Tekst lezen</string>
+    <string name="ai_pack_faces">Gezichten</string>
+    <string name="ai_pack_subtitles">Ondertiteling</string>
+    <string name="ai_pack_cutout">Vrijstaand maken</string>
+</resources>
