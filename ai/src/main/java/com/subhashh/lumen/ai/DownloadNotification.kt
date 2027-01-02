@@ -16,10 +16,14 @@ object DownloadNotification {
 
     fun build(context: Context, pack: ModelPack, done: Long, total: Long): Notification {
         val manager = context.getSystemService(NotificationManager::class.java)
-        if (manager.getNotificationChannel(Channel) == null) {
+        val channelName = context.getString(R.string.ai_download_channel)
+        val channelDescription = context.getString(R.string.ai_download_channel_desc)
+        val channel = manager.getNotificationChannel(Channel)
+        if (channel == null || channel.name != channelName || channel.description != channelDescription) {
             manager.createNotificationChannel(
-                NotificationChannel(Channel, "Downloads", NotificationManager.IMPORTANCE_LOW).apply {
-                    description = "Downloading Smart Features models"
+                (channel ?: NotificationChannel(Channel, channelName, NotificationManager.IMPORTANCE_LOW)).apply {
+                    name = channelName
+                    description = channelDescription
                 },
             )
         }
@@ -28,16 +32,23 @@ object DownloadNotification {
             context, 0, Intent(context, CancelReceiver::class.java), PendingIntent.FLAG_IMMUTABLE,
         )
         val percent = if (total > 0) (done * 100 / total).toInt() else 0
+        val packLabel = context.getString(when (pack) {
+            ModelPack.Search -> R.string.ai_pack_search
+            ModelPack.Text -> R.string.ai_pack_text
+            ModelPack.Faces -> R.string.ai_pack_faces
+            ModelPack.Subtitles -> R.string.ai_pack_subtitles
+            ModelPack.Cutout -> R.string.ai_pack_cutout
+        })
         return NotificationCompat.Builder(context, Channel)
             .setSmallIcon(LumenAi.host.notifications.smallIcon)
-            .setContentTitle("Downloading ${pack.label}")
-            .setContentText("${megabytes(done)} of ${megabytes(total)}")
+            .setContentTitle(context.getString(R.string.ai_download_title, packLabel))
+            .setContentText(context.getString(R.string.ai_download_progress, done / 1_000_000, total / 1_000_000))
             .setProgress(100, percent, total == 0L)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setContentIntent(open)
-            .addAction(0, "Cancel", cancel)
+            .addAction(0, context.getString(R.string.ai_download_cancel), cancel)
             .build()
     }
 

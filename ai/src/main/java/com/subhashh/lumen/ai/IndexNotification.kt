@@ -30,7 +30,14 @@ object IndexNotification {
     enum class Pass(val title: String) {
         Vectors("Indexing photos and videos"),
         Text("Reading text in photos and videos"),
-        Faces("Finding faces in photos and videos"),
+        Faces("Finding faces in photos and videos");
+
+        internal val titleRes: Int
+            get() = when (this) {
+                Vectors -> R.string.ai_index_vectors
+                Text -> R.string.ai_index_text
+                Faces -> R.string.ai_index_faces
+            }
     }
 
     /**
@@ -40,7 +47,7 @@ object IndexNotification {
      */
     fun foreground(context: Context): ForegroundInfo {
         val type = if (Build.VERSION.SDK_INT >= 35) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING else ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-        return ForegroundInfo(Id, build(context, "Smart Features", "Getting ready", null), type)
+        return ForegroundInfo(Id, build(context, context.getString(R.string.ai_smart_features), context.getString(R.string.ai_index_ready), null), type)
     }
 
     fun update(context: Context, pass: Pass, done: Int, total: Int) {
@@ -53,15 +60,19 @@ object IndexNotification {
         val now = SystemClock.elapsedRealtime()
         if (now - lastShown < EveryMs) return
         lastShown = now
-        manager.notify(Id, build(context, pass.title, "%,d of %,d".format(done, total), done to total))
+        manager.notify(Id, build(context, context.getString(pass.titleRes), context.getString(R.string.ai_index_progress, done, total), done to total))
     }
 
     private fun build(context: Context, title: String, text: String, progress: Pair<Int, Int>?): Notification {
         val manager = context.getSystemService(NotificationManager::class.java)
-        if (manager.getNotificationChannel(Channel) == null) {
+        val channelName = context.getString(R.string.ai_index_channel)
+        val channelDescription = context.getString(R.string.ai_index_channel_desc)
+        val channel = manager.getNotificationChannel(Channel)
+        if (channel == null || channel.name != channelName || channel.description != channelDescription) {
             manager.createNotificationChannel(
-                NotificationChannel(Channel, "Smart Features indexing", NotificationManager.IMPORTANCE_LOW).apply {
-                    description = "Progress while Smart Features read your library"
+                (channel ?: NotificationChannel(Channel, channelName, NotificationManager.IMPORTANCE_LOW)).apply {
+                    name = channelName
+                    description = channelDescription
                 },
             )
         }
@@ -77,7 +88,7 @@ object IndexNotification {
             .setTimeoutAfter(ClearAfterMs)
             .setContentIntent(open)
             // Where people are when the phone feels slow: pause right there.
-            .addAction(0, "Pause for an hour", PendingIntent.getBroadcast(context, 0, Intent(context, PauseReceiver::class.java), PendingIntent.FLAG_IMMUTABLE))
+            .addAction(0, context.getString(R.string.ai_index_pause), PendingIntent.getBroadcast(context, 0, Intent(context, PauseReceiver::class.java), PendingIntent.FLAG_IMMUTABLE))
             .build()
     }
 
